@@ -174,6 +174,7 @@ const ChatInterface = ({
   messages,
   onSendMessage,
   isProcessing,
+  processingStatus,
   activeSheet,
   selectedContext,
   onClearSelection,
@@ -350,7 +351,7 @@ const ChatInterface = ({
                 onSheetModified={onSheetModified}
               />
             ))}
-            {isProcessing && <LoadingMessage />}
+            {isProcessing && <LoadingMessage status={processingStatus} />}
           </div>
         )}
       </div>
@@ -548,7 +549,7 @@ function ChatMessageItem({ message, onImageClick, activeSheet, onSheetModified }
 }
 
 /* Typing dots indicator */
-function LoadingMessage() {
+function LoadingMessage({ status }) {
   return (
     <div className="chat-message">
       <div className="chat-message-avatar assistant">
@@ -559,10 +560,17 @@ function LoadingMessage() {
           <span className="role">Assistant</span>
         </div>
         <div className="chat-message-content assistant">
-          <div className="typing-indicator">
-            <div className="typing-dot" />
-            <div className="typing-dot" />
-            <div className="typing-dot" />
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <div className="typing-indicator">
+              <div className="typing-dot" />
+              <div className="typing-dot" />
+              <div className="typing-dot" />
+            </div>
+            {status && (
+              <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
+                {status}
+              </span>
+            )}
           </div>
         </div>
       </div>

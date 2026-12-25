@@ -242,30 +242,43 @@ def _safe_eval_node(node: ast.AST, env: dict, funcs: dict) -> Any:
 
 # --- Public Operations ---
 
-def get_sheet_context(sheet_id: str) -> dict:
-    """Fetch column schema + first 50 rows so the AI has context."""
-    metadata, columns_schema = _get_sheet_metadata(sheet_id)
-    if not metadata:
-        return {"error": "Sheet not found"}
+def get_sheet_context(
+    sheet_id: str,
+    preloaded_meta: dict | None = None,
+    include_sample: bool = True,
+) -> dict:
+    """
+    Fetch column schema + optional sample rows so the AI has context.
+    - Reuses `preloaded_meta` from auth check to avoid a duplicate sheets_metadata query.
+    - Uses a single PostgREST query with `count="exact"` to fetch sample rows + total count together.
+    - Skips sample/count queries completely when `include_sample=False` (active UI selection).
+    """
+    if preloaded_meta and "columns_schema" in preloaded_meta:
+        metadata = preloaded_meta
+        columns_schema = _parse_schema(preloaded_meta.get("columns_schema"))
+    else:
+        metadata, columns_schema = _get_sheet_metadata(sheet_id)
+        if not metadata:
+            return {"error": "Sheet not found"}
 
-    # Get sample rows (up to 50 for content mapping)
+    if not include_sample:
+        return {
+            "file_name": metadata["file_name"],
+            "columns_schema": columns_schema,
+            "total_rows": metadata.get("total_rows", 0),
+            "sample_rows": [],
+        }
+
+    # Single query returns both first 50 rows AND exact total count
     rows_resp = (
         supabase.table("sheet_rows")
-        .select("row_index, row_data")
+        .select("row_index, row_data", count="exact")
         .eq("sheet_id", sheet_id)
         .order("row_index")
         .limit(50)
         .execute()
     )
-
-    # Get accurate row count from sheet_rows so AI isn't misled by stale metadata
-    count_resp = (
-        supabase.table("sheet_rows")
-        .select("id", count="exact")
-        .eq("sheet_id", sheet_id)
-        .execute()
-    )
-    actual_total = count_resp.count if count_resp.count is not None else metadata.get("total_rows", 0)
+    actual_total = rows_resp.count if rows_resp.count is not None else metadata.get("total_rows", 0)
 
     return {
         "file_name": metadata["file_name"],

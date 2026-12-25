@@ -7,7 +7,9 @@ import os
 import json
 import logging
 import re
+import threading
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
 from google import genai
@@ -105,13 +107,30 @@ def _extract_model_parts(response) -> tuple[list, str]:
     return function_calls, "\n".join(text_chunks).strip()
 
 
-def _call_gemini_with_retry(model_name: str, contents: list, system_instruction: str = None, tools=None, max_retries: int = 3):
-    """
-    Calls Gemini API with automatic key rotation on rate-limit (429) / overload (503) errors.
-    Returns the API response object.
-    """
-    current_key = gemini_pool.get_key()
+# Cached Gemini clients per API key (reuses underlying HTTP/TLS connections)
+_GENAI_CLIENTS: dict[str, genai.Client] = {}
+_GENAI_CLIENTS_LOCK = threading.Lock()
 
+# Models that rejected thinking_budget (cached so we don't retry twice)
+_NO_THINKING_CONFIG_MODELS: set[str] = set()
+
+
+def _get_genai_client(api_key: str) -> genai.Client:
+    with _GENAI_CLIENTS_LOCK:
+        client = _GENAI_CLIENTS.get(api_key)
+        if client is None:
+            client = genai.Client(api_key=api_key)
+            _GENAI_CLIENTS[api_key] = client
+        return client
+
+
+def _build_generate_config(
+    model_name: str,
+    system_instruction: str = None,
+    tools=None,
+    *,
+    allow_thinking_config: bool = True,
+) -> types.GenerateContentConfig:
     config_kwargs = {}
     if system_instruction:
         config_kwargs["system_instruction"] = system_instruction
@@ -120,22 +139,130 @@ def _call_gemini_with_retry(model_name: str, contents: list, system_instruction:
         config_kwargs["tool_config"] = types.ToolConfig(
             function_calling_config=types.FunctionCallingConfig(mode="AUTO")
         )
-    config = types.GenerateContentConfig(**config_kwargs)
+
+    # Minimize thinking overhead for fast chat replies:
+    # - Gemini 3.x models use `thinking_level="minimal"` (4x+ faster than default)
+    # - Gemini 2.5 models use `thinking_budget=0`
+    if allow_thinking_config and model_name not in _NO_THINKING_CONFIG_MODELS and hasattr(types, "ThinkingConfig"):
+        tc_fields = getattr(types.ThinkingConfig, "model_fields", {})
+        model_lower = model_name.lower()
+        if "gemini-3" in model_lower and "thinking_level" in tc_fields:
+            level = os.getenv("GEMINI_THINKING_LEVEL", "minimal").strip().lower()
+            if level:
+                config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=level)
+        elif "thinking_budget" in tc_fields:
+            raw_budget = os.getenv("GEMINI_THINKING_BUDGET", "0").strip()
+            if raw_budget != "":
+                try:
+                    budget = max(0, int(raw_budget))
+                    config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=budget)
+                except (TypeError, ValueError):
+                    pass
+
+    return types.GenerateContentConfig(**config_kwargs)
+
+
+def _is_thinking_unsupported_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        ("thinking" in msg and ("invalid" in msg or "not supported" in msg or "unknown" in msg or "budget" in msg or "level" in msg))
+        or ("400 invalid_argument" in msg and "request contains an invalid argument" in msg)
+    )
+
+
+def _is_retryable_gemini_error(exc: Exception) -> bool:
+    error_str = str(exc).lower()
+    return any(tok in error_str for tok in ("429", "resource_exhausted", "rate", "quota", "too many", "503", "unavailable"))
+
+
+def _call_gemini_with_retry(model_name: str, contents: list, system_instruction: str = None, tools=None, max_retries: int = 3):
+    """Calls Gemini API with cached client reuse, thinking budget cap, and key rotation."""
+    current_key = gemini_pool.get_key()
+    use_thinking_cfg = True
 
     for attempt in range(max_retries):
+        config = _build_generate_config(
+            model_name,
+            system_instruction=system_instruction,
+            tools=tools,
+            allow_thinking_config=use_thinking_cfg,
+        )
         try:
-            client = genai.Client(api_key=current_key)
+            client = _get_genai_client(current_key)
             return client.models.generate_content(
                 model=model_name,
                 contents=contents,
                 config=config,
             )
         except Exception as e:
-            error_str = str(e).lower()
-            is_retryable = any(tok in error_str for tok in ("429", "resource_exhausted", "rate", "quota", "too many", "503", "unavailable"))
-
-            if is_retryable and attempt < max_retries - 1:
+            if use_thinking_cfg and _is_thinking_unsupported_error(e):
+                _NO_THINKING_CONFIG_MODELS.add(model_name)
+                use_thinking_cfg = False
+                config = _build_generate_config(
+                    model_name, system_instruction=system_instruction, tools=tools, allow_thinking_config=False
+                )
+                return _get_genai_client(current_key).models.generate_content(
+                    model=model_name, contents=contents, config=config
+                )
+            if _is_retryable_gemini_error(e) and attempt < max_retries - 1:
                 logger.warning(f"Gemini retryable error on key ...{current_key[-4:]} (attempt {attempt + 1}/{max_retries}). Switching key...")
+                gemini_pool.mark_rate_limited(current_key)
+                current_key = gemini_pool.get_key()
+            else:
+                raise
+
+
+def _stream_gemini_turn(model_name: str, contents: list, system_instruction: str = None, tools=None, max_retries: int = 3):
+    """
+    Yields ("text", delta_str) while streaming from Gemini, and finally yields
+    ("complete", function_calls, model_content_parts, full_text).
+    """
+    current_key = gemini_pool.get_key()
+    use_thinking_cfg = True
+
+    for attempt in range(max_retries):
+        config = _build_generate_config(
+            model_name,
+            system_instruction=system_instruction,
+            tools=tools,
+            allow_thinking_config=use_thinking_cfg,
+        )
+        emitted_any = False
+        try:
+            client = _get_genai_client(current_key)
+            function_calls = []
+            raw_parts = []
+            text_chunks = []
+
+            for chunk in client.models.generate_content_stream(
+                model=model_name,
+                contents=contents,
+                config=config,
+            ):
+                candidates = getattr(chunk, "candidates", None) or []
+                if not candidates:
+                    continue
+                content = getattr(candidates[0], "content", None)
+                parts = getattr(content, "parts", None) or []
+                for part in parts:
+                    raw_parts.append(part)
+                    fc = getattr(part, "function_call", None)
+                    if fc is not None and getattr(fc, "name", None):
+                        function_calls.append(fc)
+                    elif getattr(part, "text", None) and not getattr(part, "thought", False):
+                        emitted_any = True
+                        text_chunks.append(part.text)
+                        yield ("text", part.text)
+
+            yield ("complete", function_calls, raw_parts, "".join(text_chunks).strip())
+            return
+        except Exception as e:
+            if not emitted_any and use_thinking_cfg and _is_thinking_unsupported_error(e):
+                _NO_THINKING_CONFIG_MODELS.add(model_name)
+                use_thinking_cfg = False
+                continue
+            if not emitted_any and _is_retryable_gemini_error(e) and attempt < max_retries - 1:
+                logger.warning(f"Gemini stream retryable error on key ...{current_key[-4:]} (attempt {attempt + 1}/{max_retries}). Switching key...")
                 gemini_pool.mark_rate_limited(current_key)
                 current_key = gemini_pool.get_key()
             else:
@@ -666,11 +793,17 @@ def build_system_prompt(context: dict, selected_context: list | None = None) -> 
             "the user does NOT need to mention 'selected' or 'these'. Only query/include the rest of the sheet if the user explicitly asks about 'the whole sheet', 'all rows', or 'entire table'.\n"
         )
 
+    sample_section_note = (
+        "(Note: Sample rows are omitted while cells are selected to reduce latency. Use `find_row_by_content` if explicitly asked about rows outside the selection.)"
+        if (has_selection and not context["sample_rows"])
+        else f"(Note: The data below shows a sample of up to {len(context['sample_rows'])} rows to save token space. The total number of rows is {context['total_rows']})."
+    )
+
     return f"""You are an AI assistant for SheetX, a spreadsheet editor. You help users edit their sheets using natural language.
 
 CURRENT SHEET: "{context['file_name']}"
 TOTAL ROWS BEYOND HEADERS: {context['total_rows']}
-(Note: The data below shows a sample of up to {len(context['sample_rows'])} rows to save token space. The total number of rows is {context['total_rows']}).
+{sample_section_note}
 
 COLUMN KEY MAPPING (you MUST use these exact column keys when calling tools):
 {columns_info}
@@ -716,13 +849,8 @@ CRITICAL RULES:
 """
 
 
-@chat_router.post("/chat")
-async def chat_with_ai(
-    req: ChatRequest,
-    request: Request,
-    user: AuthUser | None = Depends(get_optional_user),
-):
-    """Process a chat message using Gemini AI with function calling."""
+def _prepare_chat_inputs(req: ChatRequest, request: Request, user: AuthUser | None):
+    """Shared auth, rate-limit, context, and prompt preparation for /chat and /chat/stream."""
     enforce_rate_limit(request, "chat", user.id if user else None, auth_max=30, anon_max=10, window_seconds=60)
 
     # Authorize sheet access BEFORE loading context or calling Gemini
@@ -737,16 +865,21 @@ async def chat_with_ai(
     except RuntimeError as e:
         raise safe_error(logger, "GEMINI_MODEL missing", e, public_message="AI service is not configured.")
 
-    # 1. Get sheet context
-    context = get_sheet_context(req.sheet_id)
+    has_selection = bool(req.selected_context and len(req.selected_context) > 0)
+
+    # Reuse `meta` from auth check (no duplicate sheets_metadata query),
+    # and skip 50 sample rows completely when the user has cells selected.
+    context = get_sheet_context(
+        req.sheet_id,
+        preloaded_meta=meta,
+        include_sample=not has_selection,
+    )
     if "error" in context:
         raise HTTPException(status_code=404, detail="Sheet not found.")
 
-    # 2. Build Gemini contents with conversation history
     system_prompt = build_system_prompt(context, req.selected_context)
     contents = []
 
-    # Inject previous conversation history (last 10 valid messages max to stay within context limits)
     if req.history:
         for msg in req.history[-10:]:
             if not isinstance(msg, dict):
@@ -759,10 +892,9 @@ async def chat_with_ai(
                     types.Content(role=gemini_role, parts=[types.Part.from_text(text=content)])
                 )
 
-    # Add current user message
     user_text = (req.message or "").strip()
     selection_prefix = ""
-    if req.selected_context and len(req.selected_context) > 0:
+    if has_selection:
         sel_rows = len(req.selected_context)
         sel_cols = []
         for sel in req.selected_context:
@@ -797,8 +929,149 @@ async def chat_with_ai(
         user_parts.append(types.Part.from_text(text=f"{selection_prefix}{user_text}"))
 
     contents.append(types.Content(role="user", parts=user_parts))
+    return model_name, system_prompt, contents, _build_gemini_tools(TOOLS)
 
-    gemini_tools = _build_gemini_tools(TOOLS)
+
+def _execute_tool_batch(sheet_id: str, function_calls: list):
+    """Execute a batch of LLM tool calls (deleting rows in descending order) and return (results, response_parts, data_modified)."""
+    prepared_calls = []
+    for idx, fc in enumerate(function_calls):
+        func_name = fc.name
+        raw_args = dict(fc.args) if fc.args is not None else {}
+        args = _normalize_tool_args(func_name, raw_args)
+        prepared_calls.append((idx, fc, func_name, args))
+
+    delete_calls = [p for p in prepared_calls if p[2] == "delete_row" and isinstance(p[3].get("row_index"), int)]
+    other_calls = [p for p in prepared_calls if not (p[2] == "delete_row" and isinstance(p[3].get("row_index"), int))]
+    delete_calls.sort(key=lambda p: p[3]["row_index"], reverse=True)
+    execution_order = other_calls + delete_calls
+
+    data_modified = False
+    result_by_idx = {}
+    for orig_idx, fc, func_name, args in execution_order:
+        func = FUNCTION_MAP.get(func_name)
+        if not func:
+            res = {"success": False, "message": f"Unknown function: {func_name}"}
+        else:
+            try:
+                res = func(sheet_id=sheet_id, **args)
+                if res.get("success") and func_name not in READ_ONLY_TOOLS:
+                    data_modified = True
+            except TypeError:
+                res = {"success": False, "message": f"Invalid arguments for {func_name}."}
+            except Exception as e:
+                logger.exception("Tool execution failed for %s: %s", func_name, e)
+                res = {"success": False, "message": f"Operation '{func_name}' failed."}
+        result_by_idx[orig_idx] = (fc, func_name, res)
+
+    batch_results = []
+    response_parts = []
+    for orig_idx in range(len(prepared_calls)):
+        fc, func_name, res = result_by_idx[orig_idx]
+        batch_results.append(res)
+        llm_res = _summarize_tool_result_for_llm(func_name, res)
+        response_parts.append(
+            types.Part.from_function_response(name=func_name, response=llm_res)
+        )
+    return batch_results, response_parts, data_modified
+
+
+def _sse_event(payload: dict) -> str:
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+@chat_router.post("/chat/stream")
+async def chat_with_ai_stream(
+    req: ChatRequest,
+    request: Request,
+    user: AuthUser | None = Depends(get_optional_user),
+):
+    """SSE-streaming chat endpoint for fast perceived response times."""
+    model_name, system_prompt, contents, gemini_tools = _prepare_chat_inputs(req, request, user)
+
+    def event_generator():
+        action_performed = False
+        data_modified = False
+        results = []
+        followup_failed = False
+        last_reply_text = ""
+
+        MAX_ITERATIONS = 5
+        try:
+            for _ in range(MAX_ITERATIONS + 1):
+                function_calls = []
+                raw_parts = []
+                turn_text = ""
+
+                for event in _stream_gemini_turn(
+                    model_name=model_name,
+                    contents=contents,
+                    system_instruction=system_prompt,
+                    tools=gemini_tools,
+                ):
+                    if event[0] == "text":
+                        yield _sse_event({"type": "token", "text": event[1]})
+                    elif event[0] == "complete":
+                        _, function_calls, raw_parts, turn_text = event
+
+                if turn_text:
+                    last_reply_text = turn_text
+
+                if not function_calls:
+                    break
+
+                action_performed = True
+                contents.append(types.Content(role="model", parts=raw_parts))
+
+                tool_names = ", ".join(fc.name for fc in function_calls[:3])
+                yield _sse_event({"type": "status", "text": f"Running {tool_names}..."})
+
+                batch_results, response_parts, batch_modified = _execute_tool_batch(req.sheet_id, function_calls)
+                results.extend(batch_results)
+                if batch_modified:
+                    data_modified = True
+                contents.append(types.Content(role="user", parts=response_parts))
+
+        except Exception as e:
+            logger.exception("Streaming Gemini error: %s", e)
+            if not results:
+                yield _sse_event({"type": "error", "detail": "AI service failed to respond. Please try again."})
+                return
+            followup_failed = True
+
+        fallback_lines = [r.get("message") or r.get("summary") or "" for r in results]
+        fallback_text = "\n".join([line for line in fallback_lines if line])
+        final_reply = (last_reply_text if (last_reply_text and not followup_failed) else "") or fallback_text
+        all_success = all(r.get("success", False) for r in results) if results else True
+
+        yield _sse_event({
+            "type": "done",
+            "reply": final_reply,
+            "action_performed": action_performed,
+            "data_modified": data_modified,
+            "success": all_success,
+            "details": results,
+        })
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@chat_router.post("/chat")
+async def chat_with_ai(
+    req: ChatRequest,
+    request: Request,
+    user: AuthUser | None = Depends(get_optional_user),
+):
+    """Process a chat message using Gemini AI with function calling."""
+    model_name, system_prompt, contents, gemini_tools = _prepare_chat_inputs(req, request, user)
 
     # 3. Call Gemini with key rotation
     try:

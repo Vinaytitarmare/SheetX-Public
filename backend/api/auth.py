@@ -228,7 +228,7 @@ def assert_sheet_access(
     resp = (
         get_db()
         .table("sheets_metadata")
-        .select("id, owner_id, is_public, file_name")
+        .select("id, owner_id, is_public, file_name, columns_schema, total_rows")
         .eq("id", valid_id)
         .limit(1)
         .execute()

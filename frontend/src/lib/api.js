@@ -222,6 +222,65 @@ export const sheetApi = {
         return response.json();
     },
 
+    async streamChatMessage(sheetId, message, history = [], selectedContext = null, imageData = null, onEvent = null) {
+        const payload = { sheet_id: sheetId, message, history };
+        if (selectedContext) payload.selected_context = selectedContext;
+        if (imageData) payload.image_data = imageData;
+
+        const response = await authFetch(`${API_BASE_URL}/chat/stream`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+
+        if (!response.ok) {
+            const errorData = await response.json().catch(() => ({}));
+            throw new Error(errorData.detail || 'Chat request failed');
+        }
+
+        if (!response.body) {
+            return this.sendChatMessage(sheetId, message, history, selectedContext, imageData);
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let finalPayload = null;
+
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+
+            const parts = buffer.split('\n\n');
+            buffer = parts.pop() || '';
+
+            for (const part of parts) {
+                const lines = part.split('\n');
+                for (const line of lines) {
+                    if (!line.startsWith('data: ')) continue;
+                    const raw = line.slice(6).trim();
+                    if (!raw) continue;
+                    let evt;
+                    try {
+                        evt = JSON.parse(raw);
+                    } catch {
+                        continue;
+                    }
+                    if (evt.type === 'error') {
+                        throw new Error(evt.detail || 'Chat stream failed');
+                    }
+                    if (onEvent) onEvent(evt);
+                    if (evt.type === 'done') {
+                        finalPayload = evt;
+                    }
+                }
+            }
+        }
+
+        return finalPayload || { reply: '', action_performed: false, data_modified: false, details: [] };
+    },
+
     async querySheet(sheetId, message, selectedContext = null) {
         return this.sendChatMessage(sheetId, message, [], selectedContext);
     },

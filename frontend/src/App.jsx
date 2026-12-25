@@ -23,6 +23,7 @@ function App() {
   const [sheetsLoading, setSheetsLoading] = useState(true);
   const [messagesBySheet, setMessagesBySheet] = useState({});
   const [isProcessing, setIsProcessing] = useState(false);
+  const [processingStatus, setProcessingStatus] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
   const [selectedContext, setSelectedContext] = useState(null);
   const [isCreating, setIsCreating] = useState(false);
@@ -140,15 +141,49 @@ function App() {
     };
     appendMessage(targetSheetId, userMsg);
     setIsProcessing(true);
+    setProcessingStatus('');
+
+    const assistantMsgId = (Date.now() + 1).toString();
+    let streamedText = '';
+    let assistantInserted = false;
+
+    const upsertAssistantMessage = (patch) => {
+      setMessagesBySheet((prev) => {
+        const list = prev[targetSheetId] || [];
+        if (!assistantInserted) {
+          assistantInserted = true;
+          return {
+            ...prev,
+            [targetSheetId]: [
+              ...list,
+              { id: assistantMsgId, role: 'assistant', content: '', timestamp: Date.now(), ...patch },
+            ],
+          };
+        }
+        return {
+          ...prev,
+          [targetSheetId]: list.map((m) => (m.id === assistantMsgId ? { ...m, ...patch } : m)),
+        };
+      });
+    };
 
     try {
-      const response = await sheetApi.sendChatMessage(
+      const response = await sheetApi.streamChatMessage(
         targetSheetId,
         trimmed,
         priorHistory,
         selectedContext,
-        imageData
+        imageData,
+        (evt) => {
+          if (evt.type === 'token' && evt.text) {
+            streamedText += evt.text;
+            upsertAssistantMessage({ content: streamedText });
+          } else if (evt.type === 'status' && evt.text) {
+            setProcessingStatus(evt.text);
+          }
+        }
       );
+
       let chartData = null;
       let anomalyDict = {};
       let anomalyScanRan = false;
@@ -158,7 +193,6 @@ function App() {
         if (toolWithChart) {
           chartData = toolWithChart.chart;
         }
-        // Extract anomalies from any detect_anomalies tool call
         response.details.forEach((detail) => {
           if (detail && Array.isArray(detail.anomalies)) {
             anomalyScanRan = true;
@@ -174,24 +208,19 @@ function App() {
       }
 
       const hasAnomalies = Object.keys(anomalyDict).length > 0;
+      const finalContent = response.reply || streamedText || '';
 
-      const assistantMsg = {
-        id: (Date.now() + 1).toString(),
-        role: 'assistant',
-        content: response.reply || response.answer || '',
+      upsertAssistantMessage({
+        content: finalContent,
         anomalies: hasAnomalies ? anomalyDict : undefined,
         chart: chartData,
         details: response.details,
-        timestamp: Date.now(),
-      };
-
-      appendMessage(targetSheetId, assistantMsg);
+      });
 
       if (anomalyScanRan) {
         setAnomalies(anomalyDict);
       }
 
-      // Only refresh sheet metadata/rows when the AI actually modified the sheet
       const shouldRefresh = response.data_modified === true || (response.action_performed && response.data_modified !== false);
       if (shouldRefresh) {
         await fetchSheets();
@@ -200,14 +229,12 @@ function App() {
 
     } catch (err) {
       console.error('Failed to query sheet:', err);
-      appendMessage(targetSheetId, {
-        id: (Date.now() + 1).toString(),
-        role: 'assistant',
+      upsertAssistantMessage({
         content: `Sorry, I encountered an error: ${err.message || 'Please try again.'}`,
-        timestamp: Date.now(),
       });
     } finally {
       setIsProcessing(false);
+      setProcessingStatus('');
     }
   };
 
@@ -359,6 +386,7 @@ function App() {
                     messages={messages}
                     onSendMessage={handleSendMessage}
                     isProcessing={isProcessing}
+                    processingStatus={processingStatus}
                     activeSheet={activeSheet}
                     selectedContext={selectedContext}
                     onClearSelection={() => setSelectedContext(null)}
