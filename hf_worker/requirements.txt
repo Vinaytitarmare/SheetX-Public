@@ -1,0 +1,9 @@
+docling
+easyocr
+pandas
+openpyxl
+fastapi
+python-multipart
+uvicorn[standard]
+python-dotenv
+google-genai

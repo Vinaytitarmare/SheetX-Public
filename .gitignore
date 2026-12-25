@@ -1,0 +1,22 @@
+node_modules
+dist
+.DS_Store
+server/public
+vite.config.ts.*
+*.tar.gz
+
+# Backend / Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.env
+*.ENV
+.env
+.ENV
+.venv/
+venv/
+ENV/
+env.bak/
+venv.bak/
+.mypy_cache/
+.pytest_cache/

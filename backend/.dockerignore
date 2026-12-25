@@ -1,0 +1,16 @@
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.env
+.ENV
+*.env
+*.ENV
+.venv
+venv
+.git
+.gitignore
+README.md
+schema.sql
+sampledata/
+test_*.py

@@ -1,0 +1,10 @@
+pandas
+openpyxl
+supabase
+python-dotenv
+fastapi
+uvicorn[standard]
+python-multipart
+google-genai>=1.20.0
+PyJWT[crypto]
+httpx
