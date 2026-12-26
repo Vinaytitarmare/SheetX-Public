@@ -1,13 +1,17 @@
 from dotenv import load_dotenv
 load_dotenv()
 
+import logging
+import os
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from api.auth import auth_router
 from api.routes import router as api_router
 from api.chat import chat_router
+from api.security import get_client_ip, get_db, rate_limiter
 
-import os
+logger = logging.getLogger("sheetx.main")
 
 app = FastAPI(title="SheetX API")
 
@@ -57,3 +61,18 @@ app.include_router(chat_router, prefix="/api")
 @app.get("/")
 def read_root():
     return {"message": "Welcome to SheetX API"}
+
+
+@app.get("/health")
+def health_check(request: Request):
+    """Lightweight health check that verifies both backend and Supabase DB connectivity (for cron keep-alive)."""
+    rate_limiter.check("health", f"ip:{get_client_ip(request)}", max_requests=30, window_seconds=60)
+    try:
+        get_db().table("sheets_metadata").select("id").limit(1).execute()
+        return {"status": "ok", "backend": "up", "database": "up"}
+    except Exception as exc:
+        logger.warning("Health check DB ping failed: %s", exc)
+        return JSONResponse(
+            status_code=503,
+            content={"status": "degraded", "backend": "up", "database": "down"},
+        )
